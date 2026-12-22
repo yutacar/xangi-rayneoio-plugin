@@ -1,0 +1,212 @@
+--- a/src/rayneo-policy.ts
++++ b/src/rayneo-policy.ts
+@@ -27,3 +27,28 @@
+     ...(backend?{defaultBackend:backend}:{}),...(model?{defaultModel:model}:{})
+   }}
+ }
++
++// Only repeat a verified answer to an exact, context-independent arithmetic question.
++// No conversation text, tools, network results or arbitrary assistant output is cached.
++const answers = new Map<string,{until:number;answer:string}>();
++export function arithmeticCache(input:string, scope:string, now=Date.now()){
++  if(process.env.XANGI_RAYNEO_CACHE==='off'||input.length>80)return;
++  const q=input.normalize('NFKC').trim();
++  const match=/^(?:計算して[、 ]*|calculate +|计算 *)?(\d{1,6}) *([+*×÷/-]) *(\d{1,6})(?: *=|は|はいくつ|是多少)?[?。]?$/i.exec(q);
++  if(!match)return;
++  const a=Number(match[1]),b=Number(match[3]),op=match[2];
++  const number=op==='+'?a+b:op==='-'?a-b:op==='*'||op==='×'?a*b:a/b;
++  if(!Number.isSafeInteger(number))return;
++  const key=JSON.stringify([scope,q]);
++  const prior=answers.get(key);
++  return {
++    hit:prior&&prior.until>now?prior.answer:undefined,
++    save(raw:string){
++      const answer=raw.normalize('NFKC').trim();
++      const value=String(number);
++      if(![value,value+'.',value+'です。',value+'です',value+'。'].includes(answer))return;
++      if(answers.size>=64)answers.delete(answers.keys().next().value!);
++      answers.set(key,{until:now+300000,answer});
++    }
++  };
++}
+--- a/src/pet-inbox-server.ts
++++ b/src/pet-inbox-server.ts
+@@ -245,6 +245,11 @@
+   const entry = getSessionEntry(appSessionId);
+   if (!entry) {
+     sendJson(res, 404, { error: `Session ${appSessionId} not found` });
++    return true;
++  }
++  if (url === '/api/device/inbox' && body.source === 'rayneo-io' &&
++      (entry.scope === 'scheduler' || isSecretSession(appSessionId))) {
++    sendJson(res, 403, { error: 'Invalid RayNeo session' });
+     return true;
+   }
+   if (entry.platform !== 'web') {
+--- a/src/dynamic-runner.ts
++++ b/src/dynamic-runner.ts
+@@ -6,7 +6,8 @@
+ import { setSecretTurnInput } from './transcript-logger.js';
+ import { isSecretSession } from './secret.js';
+ import { handleSecretCommand } from './secret-command.js';
+-import { readSessionMessages } from './transcript-logger.js';
++import { readSessionMessages, logPrompt, logResponse } from './transcript-logger.js';
++import { arithmeticCache } from './rayneo-policy.js';
+ import { runTeamTurn, cancelTeam, teamTimeoutState, extendTeamTimeout } from './team-runner.js';
+ import { sessionAgent, resolveAgentBackend } from './agent-selection.js';
+ import { EventEmitter } from 'events';
+@@ -398,10 +399,27 @@
+     try {
+       runOptions?.signal?.throwIfAborted();
+       if (runOptions?.rayneoClock) runOptions.rayneoClock.run = performance.now();
++      const cache = runOptions?.rayneoClock && runOptions.appSessionId && !runOptions.secret &&
++        !runOptions.internalTask && enrichedPrompt === prompt && !sessionAgent(runOptions.appSessionId)
++        ? arithmeticCache(runOptions.userText ?? '', JSON.stringify([runOptions.appSessionId,resolved.backend,resolved.model]))
++        : undefined;
++      if(cache?.hit && runOptions?.sessionId && runOptions.appSessionId && runOptions.rayneoClock){
++        const dir=runOptions.workdir??this.workdir;
++        const cached={result:cache.hit,sessionId:runOptions.sessionId};
++        runOptions.rayneoClock.cached=true;
++        logPrompt(dir,runOptions.appSessionId,runOptions.userText??prompt,runOptions.promptSource);
++        logResponse(dir,runOptions.appSessionId,cached);
++        guarded.callbacks.onText?.(cache.hit,cache.hit);
++        const result=guarded.finish(cached);
++        await this.finishModelExecution(runOptions,execution,result);
++        callbacks.onComplete?.(result);
++        return result;
++      }
+       const rawResult = await withPrivateDiagnostics(Boolean(runOptions?.secret), () =>
+         runner.runStream(enrichedPrompt, guarded.callbacks, runOptions)
+       );
+       const result = guarded.finish(rawResult);
++      if(!result.failed&&!result.attachments?.length)cache?.save(result.result);
+       this.recordResolvedBackend(runOptions, resolved, result);
+       await this.finishModelExecution(runOptions, execution, result);
+       callbacks.onComplete?.(result);
+--- a/src/agent-runner.ts
++++ b/src/agent-runner.ts
+@@ -36,7 +36,7 @@
+   platform?: ChatPlatform; // 実行元プラットフォーム（Web/EvenとDiscordのprompt分離用）
+   defaultBackend?: AgentBackend; // 実行経路ごとの backend default（CHANNEL_OVERRIDES が優先）
+   rayneoSkipSearch?: boolean;
+-  rayneoClock?: { start: number; run?: number; ready?: number; first?: number };
++  rayneoClock?: { start: number; cached?: boolean; run?: number; ready?: number; first?: number };
+   defaultModel?: string; // 実行経路ごとの model default
+   defaultEffort?: EffortLevel; // 実行経路ごとの effort default
+   defaultLocalLlmMode?: LocalLlmMode; // 実行経路ごとの Local LLM mode default
+--- a/src/bubble-events-runner.ts
++++ b/src/bubble-events-runner.ts
+@@ -151,6 +151,7 @@
+     completeActivity(ctx, publicResult);
+     const end = performance.now();
+     const rayneo = clock?.run === undefined ? undefined : {
++      ...(clock.cached ? { cacheHit: 1 } : {}),
+       hostMs: Math.round(clock.run - clock.start),
+       ...(clock.ready === undefined ? {} : { startupMs: Math.round(clock.ready - clock.run) }),
+       backendMs: Math.max(0, Math.round((clock.first ?? end) - (clock.ready ?? clock.run))),
+--- a/src/local-llm/types.ts
++++ b/src/local-llm/types.ts
+@@ -55,6 +55,7 @@
+   'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
+ 
+ export interface LLMChatOptions {
++  rayneo?: boolean;
+   onModel?: (model: string) => void;
+   /** Usage reported by each completed streaming request, including any fallback request. */
+   onUsage?: (usage: LLMChatResponse['usage']) => void;
+--- a/src/local-llm/llm-client.ts
++++ b/src/local-llm/llm-client.ts
+@@ -286,6 +286,10 @@
+       model: this.model,
+       messages: requestMessages,
+       stream,
++      ...(options?.rayneo && process.env.XANGI_RAYNEO_KEEP_ALIVE !== 'off' ? {
++        keep_alive: /^(?:-1|[1-9][0-9]{0,3}[smh])$/.test(process.env.XANGI_RAYNEO_KEEP_ALIVE ?? '')
++          ? process.env.XANGI_RAYNEO_KEEP_ALIVE : '30m'
++      } : {}),
+       think: false,
+       options: {
+         num_predict: options?.maxTokens ?? this.defaultMaxTokens,
+--- a/src/local-llm/runner.ts
++++ b/src/local-llm/runner.ts
+@@ -324,6 +324,19 @@
+ }
+ 
+ /** セッション（会話履歴） */
++// Trim only generated metadata on prior RayNeo turns. Keep the stored session intact.
++export function rayneoHistory(messages: LLMMessage[], enabled?:boolean): LLMMessage[] {
++  if (!enabled) return messages;
++  let current=messages.length-1;
++  while(current>=0 && messages[current].role!=='user')current--;
++  const guide=/\n\n\[RayNeo iO\] この回答[^\n]*?プレーンテキストで回答してください。/;
++  return messages.map((m,i)=>{
++    if(i>=current || m.role!=='user'||!guide.test(m.content))return m;
++    const content=m.content.replace(guide,'').replace(/\n\n\[USER PROMPT HOOK CONTEXT: xangi-search-preflight\][\s\S]*?\[END USER PROMPT HOOK CONTEXT: xangi-search-preflight\]/g,'');
++    return {...m,content};
++  });
++}
++
+ export interface Session {
+   messages: LLMMessage[];
+   updatedAt: number;
+@@ -1943,7 +1956,7 @@
+   ): Promise<LLMChatResponse> {
+     for (let attempt = 0; ; attempt++) {
+       options.signal?.throwIfAborted();
+-      const response = await this.llm.chat(session.messages, options);
++      const response = await this.llm.chat(rayneoHistory(session.messages,options.rayneo), options);
+       options.signal?.throwIfAborted();
+       const missing = (response.toolCalls ?? []).flatMap((call) => {
+         const schema = options.tools?.find((tool) => tool.name === call.name)?.parameters;
+@@ -1999,6 +2012,7 @@
+           systemPrompt,
+           signal: abortController.signal,
+           onModel: (model) => this.pendingModels.get(channelId)?.add(model),
++          rayneo: !!options?.rayneoClock,
+           reasoningEffort: options?.localLlmReasoningEffort,
+         });
+       } catch (err) {
+@@ -2041,7 +2055,8 @@
+             tools: iterTools.length > 0 ? iterTools : undefined,
+             signal: abortController.signal,
+             onModel: (model) => this.pendingModels.get(channelId)?.add(model),
+-            reasoningEffort: options?.localLlmReasoningEffort,
++            rayneo: !!options?.rayneoClock,
++          reasoningEffort: options?.localLlmReasoningEffort,
+           },
+           channelId,
+           logId
+@@ -2100,6 +2115,7 @@
+           toolChoice: 'none',
+           signal: abortController.signal,
+           onModel: (model) => this.pendingModels.get(channelId)?.add(model),
++          rayneo: !!options?.rayneoClock,
+           reasoningEffort: options?.localLlmReasoningEffort,
+         });
+         this.addUsage(channelId, summary);
+@@ -2261,7 +2277,8 @@
+               tools: iterTools.length > 0 ? iterTools : undefined,
+               signal: abortController.signal,
+               onModel: (model) => this.pendingModels.get(channelId)?.add(model),
+-              reasoningEffort: options?.localLlmReasoningEffort,
++              rayneo: !!options?.rayneoClock,
++          reasoningEffort: options?.localLlmReasoningEffort,
+             },
+             channelId,
+             logId
+@@ -2339,13 +2356,14 @@
+       const driftBuffer = new StreamingDriftBuffer();
+       let totalDroppedDuringStream = false;
+       try {
+-        for await (const chunk of this.llm.chatStream(session.messages, {
++        for await (const chunk of this.llm.chatStream(rayneoHistory(session.messages,!!options?.rayneoClock), {
+           systemPrompt: finalSystemPrompt,
+           tools: finalIterTools.length > 0 ? finalIterTools : undefined,
+           toolChoice: 'none',
+           signal: abortController.signal,
+           onUsage: (usage) => this.addUsage(channelId, { usage }),
+           onModel: (model) => this.pendingModels.get(channelId)?.add(model),
++          rayneo: !!options?.rayneoClock,
+           reasoningEffort: options?.localLlmReasoningEffort,
+         })) {
+           abortController.signal.throwIfAborted();

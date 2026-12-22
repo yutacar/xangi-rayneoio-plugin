@@ -1,0 +1,364 @@
+--- a/src/rayneo-policy.ts
++++ b/src/rayneo-policy.ts
+@@ -1,5 +1,5 @@
+ // Applied only by /api/device/inbox when source === rayneo-io.
+-export function rayneoPolicy(input:string,env:NodeJS.ProcessEnv=process.env){
++export function rayneoPolicy(input:string,env:NodeJS.ProcessEnv=process.env,requested?:unknown,provider?:unknown){
+   const text=input.trim().normalize('NFKC')
+   const detail=/(詳し[くい]|くわしく|詳細|深掘り|掘り下げ|もっと長く|in (?:more )?detail|detailed|elaborate|tell me more|explain more|详细|詳細|展开说|具体说)/i.test(text)
+     && !/(詳しくなくて|詳しくしない|詳細不要|no details|不用详细)/i.test(text)
+@@ -13,10 +13,42 @@
+   // Unknown queries retain the workspace lookup. This never disables actual tools.
+   const personal=/以前|前回|さっき|記憶|予定|私の|自分の|過去|履歴|プロジェクト|ファイル|会話|メモ|覚えて|設定|workspace|project|\b(my|our|previous|remember|history|file)\b|我的|之前|项目|记录/i
+   const simple=/^(こんにちは|おはよう|こんばんは|ありがとう|おやすみ|你好|早上好|谢谢|hello\b|hi\b|thanks\b)|翻訳|訳して|英語で|和訳|計算|天気|気温|ニュース|とは[？?。]?$|\b(translate|calculate|weather|news|what is)\b|翻译|天气|新闻|^[\d\s+*/×÷().=-]+$/i
+-  const skip=!detail&&env.XANGI_RAYNEO_PREFLIGHT!=='always'&&!personal.test(text)&&simple.test(text)
++  // Standalone general questions do not need a private-workspace search.
++  const general=/^(?:.{1,48}(?:って何|とは何|の意味|の定義|を英語で|を日本語で)|(?:define|how many|convert|how much is|what does) .{1,72}|(?:什么是|请解释|换算).{1,48})[？?。.! ]*$/i.test(text)
++  const privateContext=/これ|それ|この|その|さっき|うちの|自宅|明日やる|メール|タスク|todo|予定|日記|議事録|会議|ログ|リポジトリ|資料|添付|連絡先|\b(?:this|that|email|meeting|repo|task|notes|calendar|my|our|your)\b|这个|那个|邮件|日程/i.test(text)
++  const skip=!detail&&env.XANGI_RAYNEO_PREFLIGHT!=='always'&&!personal.test(text)&&!privateContext&&(simple.test(text)||general)
++  if(typeof requested==='string'&&/^[A-Za-z0-9_][A-Za-z0-9_+.@:/-]{0,255}$/.test(requested)&&
++    typeof provider==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/.test(provider)){
++    return {guide,detail,skip,defaults:{defaultBackend:provider,defaultModel:requested}}
++  }
+   const backend=env.XANGI_RAYNEO_BACKEND?.trim()
+   const model=env.XANGI_RAYNEO_MODEL?.trim()
+   return {guide,detail,skip,defaults:{
+     ...(backend?{defaultBackend:backend}:{}),...(model?{defaultModel:model}:{})
+   }}
+ }
++
++// Only repeat a verified answer to an exact, context-independent arithmetic question.
++// No conversation text, tools, network results or arbitrary assistant output is cached.
++const answers = new Map<string,{until:number;answer:string}>();
++export function arithmeticCache(input:string, scope:string, now=Date.now()){
++  if(process.env.XANGI_RAYNEO_CACHE==='off'||input.length>80)return;
++  const q=input.normalize('NFKC').trim();
++  const match=/^(?:計算して[、 ]*|calculate +|计算 *)?(\d{1,6}) *([+*×÷/-]) *(\d{1,6})(?: *=|は|はいくつ|是多少)?[?。]?$/i.exec(q);
++  if(!match)return;
++  const a=Number(match[1]),b=Number(match[3]),op=match[2];
++  const number=op==='+'?a+b:op==='-'?a-b:op==='*'||op==='×'?a*b:a/b;
++  if(!Number.isSafeInteger(number))return;
++  const key=JSON.stringify([scope,q]);
++  const prior=answers.get(key);
++  return {
++    hit:prior&&prior.until>now?prior.answer:undefined,
++    save(raw:string){
++      const answer=raw.normalize('NFKC').trim();
++      const value=String(number);
++      if(![value,value+'.',value+'です。',value+'です',value+'。'].includes(answer))return;
++      if(answers.size>=64)answers.delete(answers.keys().next().value!);
++      answers.set(key,{until:now+300000,answer});
++    }
++  };
++}
+--- a/src/pet-inbox-server.ts
++++ b/src/pet-inbox-server.ts
+@@ -247,6 +247,11 @@
+     sendJson(res, 404, { error: `Session ${appSessionId} not found` });
+     return true;
+   }
++  if (url === '/api/device/inbox' && body.source === 'rayneo-io' &&
++      (entry.scope === 'scheduler' || isSecretSession(appSessionId))) {
++    sendJson(res, 403, { error: 'Invalid RayNeo session' });
++    return true;
++  }
+   if (entry.platform !== 'web') {
+     sendJson(res, 409, {
+       error: `Session ${appSessionId} is not a web session (platform: ${entry.platform})`,
+@@ -295,7 +300,7 @@
+   }
+   let prompt = `[プラットフォーム: Web (${label})]\n${execution?.prompt ?? text}`;
+   const rayneo = url === '/api/device/inbox' && body.source === 'rayneo-io'
+-    ? rayneoPolicy(text) : undefined;
++    ? rayneoPolicy(text, process.env, body.rayneoModel, body.rayneoBackend) : undefined;
+   if (rayneo) prompt += '\n\n' + rayneo.guide;
+   const replySuggestionsEnabled = !rayneo && loadReplySuggestionsEnabled(replySuggestions.replySuggestions);
+   if (replySuggestionsEnabled) {
+@@ -339,6 +344,7 @@
+           workdir: entry.workspacePath,
+           ...execution?.options,
+           ...(rayneo && !entry.selectedAgentId && !entry.projectId ? rayneo.defaults : {}),
++          ...(rayneo ? { rayneoClock: { start: performance.now() } } : {}),
+           ...(rayneo?.skip ? { rayneoSkipSearch: true } : {}),
+           platform: 'web',
+         }
+--- a/src/dynamic-runner.ts
++++ b/src/dynamic-runner.ts
+@@ -6,7 +6,8 @@
+ import { setSecretTurnInput } from './transcript-logger.js';
+ import { isSecretSession } from './secret.js';
+ import { handleSecretCommand } from './secret-command.js';
+-import { readSessionMessages } from './transcript-logger.js';
++import { readSessionMessages, logPrompt, logResponse } from './transcript-logger.js';
++import { arithmeticCache } from './rayneo-policy.js';
+ import { runTeamTurn, cancelTeam, teamTimeoutState, extendTeamTimeout } from './team-runner.js';
+ import { sessionAgent, resolveAgentBackend } from './agent-selection.js';
+ import { EventEmitter } from 'events';
+@@ -397,10 +398,28 @@
+     );
+     try {
+       runOptions?.signal?.throwIfAborted();
++      if (runOptions?.rayneoClock) runOptions.rayneoClock.run = performance.now();
++      const cache = runOptions?.rayneoClock && runOptions.appSessionId && !runOptions.secret &&
++        !runOptions.internalTask && enrichedPrompt === prompt && !sessionAgent(runOptions.appSessionId)
++        ? arithmeticCache(runOptions.userText ?? '', JSON.stringify([runOptions.appSessionId,resolved.backend,resolved.model]))
++        : undefined;
++      if(cache?.hit && runOptions?.sessionId && runOptions.appSessionId && runOptions.rayneoClock){
++        const dir=runOptions.workdir??this.workdir;
++        const cached={result:cache.hit,sessionId:runOptions.sessionId};
++        runOptions.rayneoClock.cached=true;
++        logPrompt(dir,runOptions.appSessionId,runOptions.userText??prompt,runOptions.promptSource);
++        logResponse(dir,runOptions.appSessionId,cached);
++        guarded.callbacks.onText?.(cache.hit,cache.hit);
++        const result=guarded.finish(cached);
++        await this.finishModelExecution(runOptions,execution,result);
++        callbacks.onComplete?.(result);
++        return result;
++      }
+       const rawResult = await withPrivateDiagnostics(Boolean(runOptions?.secret), () =>
+         runner.runStream(enrichedPrompt, guarded.callbacks, runOptions)
+       );
+       const result = guarded.finish(rawResult);
++      if(!result.failed&&!result.attachments?.length)cache?.save(result.result);
+       this.recordResolvedBackend(runOptions, resolved, result);
+       await this.finishModelExecution(runOptions, execution, result);
+       callbacks.onComplete?.(result);
+@@ -469,6 +488,10 @@
+       resolved
+     );
+     this.recordResolvedSessionMode(runOptions, resolved);
++    // Start only the local CLI capability check, never a prompt or inference.
++    if (runOptions?.rayneoClock && runOptions.channelId && !secret && runner.prepareRayneo) {
++      void runner.prepareRayneo(runOptions.channelId).catch(() => {});
++    }
+     let enrichedPrompt = runOptions?.internalTask
+       ? prompt
+       : await this.applyUserPromptSubmitHooks(prompt, runOptions);
+--- a/src/agent-runner.ts
++++ b/src/agent-runner.ts
+@@ -36,6 +36,7 @@
+   platform?: ChatPlatform; // 実行元プラットフォーム（Web/EvenとDiscordのprompt分離用）
+   defaultBackend?: AgentBackend; // 実行経路ごとの backend default（CHANNEL_OVERRIDES が優先）
+   rayneoSkipSearch?: boolean;
++  rayneoClock?: { start: number; cached?: boolean; run?: number; ready?: number; first?: number };
+   defaultModel?: string; // 実行経路ごとの model default
+   defaultEffort?: EffortLevel; // 実行経路ごとの effort default
+   defaultLocalLlmMode?: LocalLlmMode; // 実行経路ごとの Local LLM mode default
+@@ -168,6 +169,7 @@
+  * AIエージェントランナーの統一インターフェース
+  */
+ export interface AgentRunner {
++  prepareRayneo?(channelId: string): Promise<void>;
+   run(prompt: string, options?: RunOptions): Promise<RunResult>;
+   runStream(prompt: string, callbacks: StreamCallbacks, options?: RunOptions): Promise<RunResult>;
+   /** 現在処理中のリクエストをキャンセル */
+--- a/src/antigravity-cli.ts
++++ b/src/antigravity-cli.ts
+@@ -280,6 +280,26 @@
+     }
+     args.push('-p', prompt);
+     return args;
++  }
++
++  // Share completed probes only for a matching executable, search path and workspace.
++  private static readonly rayneoHelp = new Map<string, { until: number; slash: boolean; mode?: boolean }>();
++  async prepareRayneo(channelId: string): Promise<void> {
++    if (this.slashCommandCapability !== undefined || (!this.disableSlashCommands && !this.executionMode)) return;
++    const env = this.buildEnv(channelId);
++    const key = JSON.stringify([configuredBackendCommand(this.command, env), env.PATH, env.HOME, this.workdir]);
++    const cache = AntigravityRunner.rayneoHelp;
++    const hit = cache.get(key);
++    if (hit && hit.until > Date.now()) {
++      this.slashCommandCapability = hit.slash;
++      this.modeCapability = hit.mode;
++      return;
++    }
++    await this.supportsDisableSlashCommands(channelId);
++    if (this.slashCommandCapability !== undefined) {
++      if (cache.size >= 16) cache.clear();
++      cache.set(key, { until: Date.now() + 60000, slash: this.slashCommandCapability, mode: this.modeCapability });
++    }
+   }
+ 
+   private async supportsDisableSlashCommands(channelId?: string): Promise<boolean> {
+--- a/src/bubble-events-runner.ts
++++ b/src/bubble-events-runner.ts
+@@ -58,6 +58,7 @@
+   options?: RunOptions
+ ): Promise<RunResult> {
+   const { userText, eventTextSanitizer, isShutdownInterrupted, ...eventBase } = ctx;
++  const clock = options?.rayneoClock;
+   startActivity(ctx);
+   events.turnStarted({ ...eventBase, userText });
+   let errorEmitted = false;
+@@ -90,7 +91,10 @@
+       prompt,
+       {
+         onUserInput: callbacks.onUserInput,
+-        onBackendReady: () => callbacks.onBackendReady?.(),
++        onBackendReady: () => {
++          if (clock) clock.ready ??= performance.now();
++          callbacks.onBackendReady?.();
++        },
+         onStatus: (status) => callbacks.onStatus?.(status),
+         onModel: (model) => callbacks.onModel?.(model),
+         onText: (chunk, fullText) => {
+@@ -103,6 +107,7 @@
+             : chunk;
+           updateActivityText(ctx, publicFullText, publicChunk);
+           if (publicChunk) {
++            if (clock) clock.first ??= performance.now();
+             events.messageDelta({
+               ...eventBase,
+               chunk: publicChunk,
+@@ -144,7 +149,15 @@
+       ? eventTextSanitizer(completed.result)
+       : completed.result;
+     completeActivity(ctx, publicResult);
+-    events.turnComplete({ ...eventBase, text: publicResult });
++    const end = performance.now();
++    const rayneo = clock?.run === undefined ? undefined : {
++      ...(clock.cached ? { cacheHit: 1 } : {}),
++      hostMs: Math.round(clock.run - clock.start),
++      ...(clock.ready === undefined ? {} : { startupMs: Math.round(clock.ready - clock.run) }),
++      backendMs: Math.max(0, Math.round((clock.first ?? end) - (clock.ready ?? clock.run))),
++      generationMs: Math.round(end - (clock.first ?? end)),
++    };
++    events.turnComplete({ ...eventBase, text: publicResult, ...(rayneo ? { rayneo } : {}) });
+     callbacks.onComplete?.(completed);
+     return result;
+   } catch (e) {
+--- a/src/events-emitter.ts
++++ b/src/events-emitter.ts
+@@ -85,6 +85,7 @@
+   fullText: string;
+ }
+ export interface TurnCompleteOpts extends CommonOpts {
++  rayneo?: Record<string, number>;
+   text?: string;
+ }
+ export type TurnAbortedOpts = CommonOpts;
+@@ -115,7 +116,7 @@
+ type EventBody =
+   | ({ type: 'turn.started'; user_text?: string } & BaseBody)
+   | ({ type: 'message.delta'; text: string; full_text: string } & BaseBody)
+-  | ({ type: 'turn.complete'; text?: string } & BaseBody)
++  | ({ type: 'turn.complete'; text?: string; rayneo?: Record<string, number> } & BaseBody)
+   | ({ type: 'turn.aborted' } & BaseBody)
+   | ({ type: 'agent.error'; message: string } & BaseBody)
+   | ({
+@@ -234,7 +235,7 @@
+     });
+   },
+   turnComplete(opts: TurnCompleteOpts): void {
+-    publish({ type: 'turn.complete', ...baseFields(opts), text: opts.text });
++    publish({ type: 'turn.complete', ...baseFields(opts), text: opts.text, ...(opts.rayneo ? { rayneo: opts.rayneo } : {}) });
+   },
+   turnAborted(opts: TurnAbortedOpts): void {
+     publish({ type: 'turn.aborted', ...baseFields(opts) });
+--- a/src/local-llm/types.ts
++++ b/src/local-llm/types.ts
+@@ -55,6 +55,7 @@
+   'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
+ 
+ export interface LLMChatOptions {
++  rayneo?: boolean;
+   onModel?: (model: string) => void;
+   /** Usage reported by each completed streaming request, including any fallback request. */
+   onUsage?: (usage: LLMChatResponse['usage']) => void;
+--- a/src/local-llm/llm-client.ts
++++ b/src/local-llm/llm-client.ts
+@@ -286,6 +286,10 @@
+       model: this.model,
+       messages: requestMessages,
+       stream,
++      ...(options?.rayneo && process.env.XANGI_RAYNEO_KEEP_ALIVE !== 'off' ? {
++        keep_alive: /^(?:-1|[1-9][0-9]{0,3}[smh])$/.test(process.env.XANGI_RAYNEO_KEEP_ALIVE ?? '')
++          ? process.env.XANGI_RAYNEO_KEEP_ALIVE : '30m'
++      } : {}),
+       think: false,
+       options: {
+         num_predict: options?.maxTokens ?? this.defaultMaxTokens,
+--- a/src/local-llm/runner.ts
++++ b/src/local-llm/runner.ts
+@@ -324,6 +324,19 @@
+ }
+ 
+ /** セッション（会話履歴） */
++// Trim only generated metadata on prior RayNeo turns. Keep the stored session intact.
++export function rayneoHistory(messages: LLMMessage[], enabled?:boolean): LLMMessage[] {
++  if (!enabled) return messages;
++  let current=messages.length-1;
++  while(current>=0 && messages[current].role!=='user')current--;
++  const guide=/\n\n\[RayNeo iO\] この回答[^\n]*?プレーンテキストで回答してください。/;
++  return messages.map((m,i)=>{
++    if(i>=current || m.role!=='user'||!guide.test(m.content))return m;
++    const content=m.content.replace(guide,'').replace(/\n\n\[USER PROMPT HOOK CONTEXT: xangi-search-preflight\][\s\S]*?\[END USER PROMPT HOOK CONTEXT: xangi-search-preflight\]/g,'');
++    return {...m,content};
++  });
++}
++
+ export interface Session {
+   messages: LLMMessage[];
+   updatedAt: number;
+@@ -1943,7 +1956,7 @@
+   ): Promise<LLMChatResponse> {
+     for (let attempt = 0; ; attempt++) {
+       options.signal?.throwIfAborted();
+-      const response = await this.llm.chat(session.messages, options);
++      const response = await this.llm.chat(rayneoHistory(session.messages,options.rayneo), options);
+       options.signal?.throwIfAborted();
+       const missing = (response.toolCalls ?? []).flatMap((call) => {
+         const schema = options.tools?.find((tool) => tool.name === call.name)?.parameters;
+@@ -1999,6 +2012,7 @@
+           systemPrompt,
+           signal: abortController.signal,
+           onModel: (model) => this.pendingModels.get(channelId)?.add(model),
++          rayneo: !!options?.rayneoClock,
+           reasoningEffort: options?.localLlmReasoningEffort,
+         });
+       } catch (err) {
+@@ -2041,7 +2055,8 @@
+             tools: iterTools.length > 0 ? iterTools : undefined,
+             signal: abortController.signal,
+             onModel: (model) => this.pendingModels.get(channelId)?.add(model),
+-            reasoningEffort: options?.localLlmReasoningEffort,
++            rayneo: !!options?.rayneoClock,
++          reasoningEffort: options?.localLlmReasoningEffort,
+           },
+           channelId,
+           logId
+@@ -2100,6 +2115,7 @@
+           toolChoice: 'none',
+           signal: abortController.signal,
+           onModel: (model) => this.pendingModels.get(channelId)?.add(model),
++          rayneo: !!options?.rayneoClock,
+           reasoningEffort: options?.localLlmReasoningEffort,
+         });
+         this.addUsage(channelId, summary);
+@@ -2261,7 +2277,8 @@
+               tools: iterTools.length > 0 ? iterTools : undefined,
+               signal: abortController.signal,
+               onModel: (model) => this.pendingModels.get(channelId)?.add(model),
+-              reasoningEffort: options?.localLlmReasoningEffort,
++              rayneo: !!options?.rayneoClock,
++          reasoningEffort: options?.localLlmReasoningEffort,
+             },
+             channelId,
+             logId
+@@ -2339,13 +2356,14 @@
+       const driftBuffer = new StreamingDriftBuffer();
+       let totalDroppedDuringStream = false;
+       try {
+-        for await (const chunk of this.llm.chatStream(session.messages, {
++        for await (const chunk of this.llm.chatStream(rayneoHistory(session.messages,!!options?.rayneoClock), {
+           systemPrompt: finalSystemPrompt,
+           tools: finalIterTools.length > 0 ? finalIterTools : undefined,
+           toolChoice: 'none',
+           signal: abortController.signal,
+           onUsage: (usage) => this.addUsage(channelId, { usage }),
+           onModel: (model) => this.pendingModels.get(channelId)?.add(model),
++          rayneo: !!options?.rayneoClock,
+           reasoningEffort: options?.localLlmReasoningEffort,
+         })) {
+           abortController.signal.throwIfAborted();

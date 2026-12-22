@@ -1,0 +1,15 @@
+node_modules/
+dist/
+build/
+.DS_Store
+.env*
+.rayneo-device-token*
+.models-*
+rayneo-models.txt
+*.pem
+*.der
+*.key
+*.rpk
+.rapp/
+*.log
+pairing.txt

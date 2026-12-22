@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 2,
+  "id": "xangi-rayneo-io",
+  "displayName": "xangi-rayneo-io",
+  "version": "0.11.0",
+  "entrypoint": "scripts/xangi-extension",
+  "runtime": {"kind":"managed-http"},
+  "capabilities": [{"id":"device.rayneo-io","protocol":"http","healthPath":"/health"}],
+  "deviceIngress": {"capability":"device.rayneo-io","authentication":"extension-bearer"},
+  "setup": {"instructions":"README.md"}
+}
