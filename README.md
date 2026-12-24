@@ -2,9 +2,19 @@
 
 [日本語](README.md) · [English](README.en.md) · [简体中文](README.zh-CN.md)
 
-RayNeo iO から自分の [xangi](https://github.com/karaage0703/xangi) に接続し、応答をリアルタイムに読んだり、過去の会話を開いたり、モデルを切り替えたりできます。ここにはサーバー側の拡張、WSS ゲートウェイ、xangi 本体用パッチが含まれます。Park アプリ `xangi-rayneoio` は別途必要です。
+RayNeo iO から自分の [xangi](https://github.com/karaage0703/xangi) に接続し、応答をリアルタイムに読んだり、過去の会話を開いたり、モデルを切り替えたりできます。ここにはサーバー側の拡張、WSS ゲートウェイ、xangi 本体用パッチが含まれます。
 
-`Park 0.11.2 → Tailscale → WSS :7443/xangi → xangi 127.0.0.1:18888 → xangi-rayneo-io 0.11.0`
+## Park Store からインストール
+
+**xangi-rayneoio が Park Store で公開されました。** アプリはストアから直接インストールできます。RPK ファイルの手動インポートは不要です。
+
+1. iPhone で RayNeo AI Glasses アプリを開き、RayNeo iO が接続されていることを確認します。
+2. Park Store を開き、アプリ名 `xangi-rayneoio` を探します。
+3. アプリの詳細画面からインストールし、Park で `xangi-rayneoio` を開きます。
+
+会話には、ご自身の xangi サーバーとこのプラグインが必要です。初めての方は手順 1 から進めてください。サーバーと WSS の設定が済んでいる方は、手順 5 で接続先と端末トークンを登録してください。
+
+`xangi-rayneoio 0.11.3 → Tailscale → WSS :7443/xangi → xangi 127.0.0.1:18888 → xangi-rayneo-io 0.11.0`
 
 ## 1. 準備
 

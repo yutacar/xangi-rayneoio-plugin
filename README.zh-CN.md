@@ -2,9 +2,19 @@
 
 [日本語](README.md) · [English](README.en.md) · [简体中文](README.zh-CN.md)
 
-通过 RayNeo iO 连接自建的 [xangi](https://github.com/karaage0703/xangi) 服务器，实时查看回复、打开历史会话或切换模型。本仓库包含服务器扩展、WSS 网关和 xangi 主程序补丁。请另行安装 Park 应用 `xangi-rayneoio`。
+通过 RayNeo iO 连接自建的 [xangi](https://github.com/karaage0703/xangi) 服务器，实时查看回复、打开历史会话或切换模型。本仓库包含服务器扩展、WSS 网关和 xangi 主程序补丁。
 
-`Park 0.11.2 → Tailscale → WSS :7443/xangi → xangi 127.0.0.1:18888 → xangi-rayneo-io 0.11.0`
+## 从 Park Store 安装
+
+**xangi-rayneoio 已在 Park Store 上架。** 可直接从商店安装，无需手动导入 RPK 文件。
+
+1. 在 iPhone 上打开 RayNeo AI Glasses 应用，确认已连接 RayNeo iO。
+2. 打开 Park Store，查找应用 `xangi-rayneoio`。
+3. 在应用详情页安装，然后在 Park 中打开 `xangi-rayneoio`。
+
+使用聊天功能需要自建 xangi 服务器并安装本插件。首次配置请从下方第 1 步开始。如果服务器和 WSS 网关已在运行，请直接前往第 5 步，填写服务器地址和设备令牌。
+
+`xangi-rayneoio 0.11.3 → Tailscale → WSS :7443/xangi → xangi 127.0.0.1:18888 → xangi-rayneo-io 0.11.0`
 
 ## 1. 准备环境
 

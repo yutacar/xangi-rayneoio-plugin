@@ -2,9 +2,19 @@
 
 [日本語](README.md) · [English](README.en.md) · [简体中文](README.zh-CN.md)
 
-Connect RayNeo iO to your own [xangi](https://github.com/karaage0703/xangi) server to read streaming replies, reopen conversations and switch models. This repository contains the server extension, WSS gateway and xangi host patches. Obtain the `xangi-rayneoio` Park app separately.
+Connect RayNeo iO to your own [xangi](https://github.com/karaage0703/xangi) server to read streaming replies, reopen conversations and switch models. This repository contains the server extension, WSS gateway and xangi host patches.
 
-`Park 0.11.2 → Tailscale → WSS :7443/xangi → xangi 127.0.0.1:18888 → xangi-rayneo-io 0.11.0`
+## Install from the Park Store
+
+**xangi-rayneoio is now available on the Park Store.** Install it directly from the store without manually importing an RPK file.
+
+1. Open the RayNeo AI Glasses app on your iPhone and check that your RayNeo iO is connected.
+2. Open the Park Store and look for `xangi-rayneoio`.
+3. Install the app from its listing, then open `xangi-rayneoio` in Park.
+
+To chat, you need your own xangi server with this plugin installed. For a new setup, start at step 1 below. If your server and WSS gateway are already running, go to step 5 to enter the server address and device token.
+
+`xangi-rayneoio 0.11.3 → Tailscale → WSS :7443/xangi → xangi 127.0.0.1:18888 → xangi-rayneo-io 0.11.0`
 
 ## 1. Requirements
 
